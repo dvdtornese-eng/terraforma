@@ -1,0 +1,78 @@
+# Pubblicazione di Terraforma su Aruba (www.tornil.it), nella cartella protetta _privato/apps/terraforma/
+# Le credenziali stanno nei Secrets di questo repository (FTP_SERVER, FTP_USERNAME, FTP_PASSWORD): non compaiono mai
+# nel codice e le pull request che arrivano da fork non le ricevono. Finché mancano, qui si controlla soltanto.
+name: Pubblica su Aruba
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'public/**'
+      - 'index.html'
+      - 'package*.json'
+      - 'vite.config.js'
+      - '.github/workflows/pubblica.yml'
+  workflow_dispatch: {}
+
+concurrency:
+  group: pubblica-aruba
+  # un push più recente annulla la pubblicazione in corso: online resta sempre l'ultimo commit
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verifica:
+    uses: ./.github/workflows/verifica.yml
+
+  pubblica:
+    needs: verifica
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Scarica il codice
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Prepara Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Installa le dipendenze e compila
+        run: |
+          npm ci
+          npm run build
+
+      - name: Controlla che ci siano i Secrets
+        id: dove
+        env:
+          PRONTO: ${{ secrets.FTP_SERVER != '' && secrets.FTP_USERNAME != '' && secrets.FTP_PASSWORD != '' }}
+        run: |
+          if [ "$PRONTO" = "true" ]; then echo "pronto=si" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "pronto=no" >> "$GITHUB_OUTPUT"
+          echo "::warning::Mancano i Secrets FTP_SERVER, FTP_USERNAME o FTP_PASSWORD: controllato ma NON pubblicato."
+
+      - name: Segna la versione pubblicata
+        if: steps.dove.outputs.pronto == 'si'
+        run: git rev-parse HEAD > dist/versione.txt
+
+      # solo in FTPS, dopo aver controllato il certificato; alla fine rilegge dal server la versione pubblicata
+      - name: Carica su Aruba
+        if: steps.dove.outputs.pronto == 'si'
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          FTP_CARTELLA: ${{ vars.FTP_CARTELLA || '/www.tornil.it/' }}
+        run: python3 .github/carica.py dist "${FTP_CARTELLA%/}/_privato/apps/terraforma/"
+
+      - name: Controlla che l'app resti dietro l'accesso
+        if: steps.dove.outputs.pronto == 'si'
+        run: |
+          CODICE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 https://www.tornil.it/apps/terraforma/)
+          echo "App senza sessione: HTTP $CODICE."
+          case "$CODICE" in 301|302|303|401|403|404) ;; *) echo "::error::L'app senza accesso risponde $CODICE"; exit 1 ;; esac
